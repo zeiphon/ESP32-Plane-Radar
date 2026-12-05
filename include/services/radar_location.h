@@ -12,6 +12,12 @@ double lon();
 /** Parse portal strings, validate, persist to NVS, update runtime values. */
 bool saveFromStrings(const char* lat_str, const char* lon_str);
 
+/** Validate, persist to NVS, update runtime values. */
+bool save(double lat, double lon);
+
+/** Bumps every time the location changes (cache invalidation). */
+unsigned long revision();
+
 /** Clear stored coordinates (e.g. with WiFi credential reset). */
 void clear();
 

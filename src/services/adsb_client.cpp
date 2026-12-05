@@ -27,6 +27,8 @@ size_t s_aircraft_count = 0;
 unsigned long s_last_update_ms = 0;
 PollFn s_poll_fn = nullptr;
 SemaphoreHandle_t s_mutex = nullptr;
+FetchStats s_stats;
+int s_last_error = 0;
 
 /** Publish parsed aircraft to the shared buffer atomically. */
 void publish(const Aircraft* src, size_t count) {
@@ -276,7 +278,9 @@ size_t snapshotAircraft(Aircraft* out, size_t max_out,
   return count;
 }
 
-bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
+namespace {
+
+bool fetchUpdateImpl(double center_lat, double center_lon, float fetch_radius_km) {
   const float dist_nm = kmToNauticalMiles(fetch_radius_km);
 
   String url = kApiBase;
@@ -314,6 +318,7 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
   const int code = performGetWithPoll(http);
   if (code != HTTP_CODE_OK) {
     Serial.printf("adsb: HTTP %d\n", code);
+    s_last_error = code;
     http.end();
     return false;
   }
@@ -393,6 +398,41 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
   publish(parsed, n);
   Serial.printf("adsb: %u aircraft\n", static_cast<unsigned>(n));
   return true;
+}
+
+}  // namespace
+
+bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
+  s_last_error = -1000;  // generic failure unless the HTTP layer says otherwise
+  const unsigned long started = millis();
+  const bool ok = fetchUpdateImpl(center_lat, center_lon, fetch_radius_km);
+  FetchStats stats = s_stats;
+  stats.last_attempt_ms = started;
+  if (ok) {
+    ++stats.ok;
+  } else {
+    ++stats.failed;
+    stats.last_error = s_last_error;
+  }
+  if (s_mutex != nullptr) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+  }
+  s_stats = stats;
+  if (s_mutex != nullptr) {
+    xSemaphoreGive(s_mutex);
+  }
+  return ok;
+}
+
+FetchStats fetchStats() {
+  if (s_mutex != nullptr) {
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+  }
+  const FetchStats stats = s_stats;
+  if (s_mutex != nullptr) {
+    xSemaphoreGive(s_mutex);
+  }
+  return stats;
 }
 
 }  // namespace services::adsb

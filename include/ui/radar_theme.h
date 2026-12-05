@@ -16,6 +16,9 @@ constexpr int kCardinalNorthOffsetY = -1;
 /** S: offset from bottom edge (bottom_center, positive = down). */
 constexpr int kCardinalSouthOffsetY = 3;
 
+/** Rotated map: pull diagonal cardinal letters this far toward the centre. */
+constexpr float kCardinalDiagonalInsetPx = 3.0f;
+
 /** Gap between scale label right edge and outer ring on the east spoke (px). */
 constexpr int kScaleGapFromOuterRing = 6;
 
