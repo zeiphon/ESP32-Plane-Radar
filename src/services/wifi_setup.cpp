@@ -15,7 +15,10 @@
 #endif
 
 #include "config.h"
+#include "services/display_settings.h"
 #include "services/radar_location.h"
+#include "services/road_store.h"
+#include "services/web_api.h"
 #include "ui/radar_range.h"
 #include "ui/status_screens.h"
 
@@ -62,6 +65,8 @@ constexpr char kPrefsForcePortalKey[] = "portal";
 bool s_force_config_portal = false;
 WiFiManager s_wm;
 bool s_wm_configured = false;
+/** True while starting the LAN portal: the new web UI then owns "/". */
+bool s_serve_ui_at_root = false;
 
 void ensureWifiManager();
 void startLanWebPortal();
@@ -194,7 +199,9 @@ void resetWifiCredentials() {
   eraseWifiCredentials();
   services::location::clear();
   ui::radar::unitsReset();
-  Serial.println("WiFi credentials, location, and units cleared");
+  services::display::reset();
+  services::roads::remove();  // roads belong to the old location
+  Serial.println("WiFi credentials, location, units, rotation and roads cleared");
 }
 
 void onConfigPortalApStarted(WiFiManager*) {
@@ -228,6 +235,20 @@ void ensureWifiManager() {
   s_wm.setHostname(config::kPortalHostname);
   s_wm.setAPCallback(onConfigPortalApStarted);
   attachPortalParams(s_wm);
+  // Portal menu: link to the full web UI. "update" is left out: the partition
+  // table has a single app slot, so WiFiManager's OTA page can't work.
+  static const char* kMenu[] = {"wifi", "custom", "info", "exit"};
+  s_wm.setMenu(kMenu, 4);
+  s_wm.setCustomMenuHTML(
+      "<form action='/app' method='get'><button>Radar settings</button></form><br/>");
+  // Runs each time WiFiManager (re)creates its web server, before it adds its
+  // own routes, so the web UI and API take precedence.
+  s_wm.setWebServerCallback([]() {
+    if (s_wm.server) {
+      services::web::registerRoutes(*s_wm.server, s_serve_ui_at_root);
+    }
+  });
+  services::web::setSettingsChangedCallback(refreshPortalParamValues);
   s_wm_configured = true;
 }
 
@@ -245,6 +266,7 @@ void startLanWebPortal() {
     MDNS.addService("http", "tcp", 80);
   }
 #endif
+  s_serve_ui_at_root = true;
   s_wm.startWebPortal();
   Serial.printf("LAN config: http://%s.local or http://%s\n",
                 config::kPortalHostname, WiFi.localIP().toString().c_str());
@@ -357,6 +379,7 @@ bool openConfigPortal() {
   WiFi.mode(WIFI_OFF);
   delay(50);
   statusScreenPortal();
+  s_serve_ui_at_root = false;  // captive portal keeps WiFiManager's pages at "/"
   s_wm.setConfigPortalBlocking(false);
   s_wm.startConfigPortal(config::kPortalApName);
   while (s_wm.getConfigPortalActive()) {

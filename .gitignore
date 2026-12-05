@@ -4,3 +4,7 @@ release/
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Generated at build time by scripts/generate_sources.py
+src/generated/
+__pycache__/

@@ -16,6 +16,7 @@ constexpr char kKeyLon[] = "lon";
 
 double s_lat = config::kDefaultRadarLat;
 double s_lon = config::kDefaultRadarLon;
+unsigned long s_revision = 1;
 
 bool parseCoord(const char* text, double* out) {
   if (text == nullptr || text[0] == '\0') {
@@ -42,6 +43,7 @@ void persist(double lat, double lon) {
   prefs.end();
   s_lat = lat;
   s_lon = lon;
+  ++s_revision;
 }
 
 }  // namespace
@@ -64,18 +66,27 @@ double lat() { return s_lat; }
 
 double lon() { return s_lon; }
 
+bool save(double lat, double lon) {
+  if (!validLatLon(lat, lon)) {
+    return false;
+  }
+  if (lat == s_lat && lon == s_lon) {
+    return true;  // unchanged: skip the NVS write
+  }
+  persist(lat, lon);
+  Serial.printf("Radar location saved: %.6f, %.6f\n", lat, lon);
+  return true;
+}
+
+unsigned long revision() { return s_revision; }
+
 bool saveFromStrings(const char* lat_str, const char* lon_str) {
   double lat = 0.0;
   double lon = 0.0;
   if (!parseCoord(lat_str, &lat) || !parseCoord(lon_str, &lon)) {
     return false;
   }
-  if (!validLatLon(lat, lon)) {
-    return false;
-  }
-  persist(lat, lon);
-  Serial.printf("Radar location saved: %.6f, %.6f\n", lat, lon);
-  return true;
+  return save(lat, lon);
 }
 
 void clear() {
@@ -86,6 +97,7 @@ void clear() {
   prefs.end();
   s_lat = config::kDefaultRadarLat;
   s_lon = config::kDefaultRadarLon;
+  ++s_revision;
 }
 
 }  // namespace services::location

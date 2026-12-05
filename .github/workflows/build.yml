@@ -1,15 +1,19 @@
-# Build firmware on push/PR; upload binaries as a short-lived artifact.
+# Build and test on pull requests and feature branches; upload the binaries as
+# a short-lived artifact. Pushes to main are built by release.yml instead.
 name: Build
 
 on:
-  push:
-    branches: [main, master]
   pull_request:
+  push:
+    branches-ignore: [main, master]
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   firmware:
@@ -17,6 +21,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # git describe → firmware version
 
       - name: Cache PlatformIO
         uses: actions/cache@v4
@@ -24,7 +30,8 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.platformio/.cache
-            .pio/libdeps
+            ~/.platformio/packages
+            ~/.platformio/platforms
           key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
           restore-keys: |
             ${{ runner.os }}-pio-
@@ -34,8 +41,16 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install PlatformIO
         run: pip install --upgrade platformio
+
+      - name: Host tests (road encoder ↔ firmware rasterizer)
+        run: test/host/run_tests.sh
 
       - name: Build
         run: pio run -e supermini
@@ -48,6 +63,7 @@ jobs:
         with:
           name: plane-radar-supermini
           if-no-files-found: error
+          retention-days: 30
           path: |
             .pio/build/supermini/firmware-merged.bin
             .pio/build/supermini/firmware.bin

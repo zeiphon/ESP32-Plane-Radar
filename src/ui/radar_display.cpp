@@ -12,8 +12,10 @@
 #include "hardware/display_font.h"
 #include "services/adsb_client.h"
 #include "services/radar_location.h"
+#include "ui/radar_projection.h"
 #include "ui/radar_range.h"
 #include "ui/radar_theme.h"
+#include "ui/road_layer.h"
 #include "ui/runway_overlay.h"
 
 namespace ui {
@@ -198,26 +200,17 @@ void initPalette() {
                                           radar::kRunwayLabelB);
 }
 
-constexpr float kKmPerDeg = 111.0f;
-constexpr float kDegToRad = 3.14159265f / 180.0f;
-
-void offsetKmFromCenter(float lat, float lon, float* dx_km, float* dy_km,
-                        float* dist_km) {
-  // Longitude degrees shrink toward the poles; scale by cos(latitude) so
-  // east-west distance isn't overstated away from the equator.
-  const float center_lat_rad =
-      static_cast<float>(services::location::lat()) * kDegToRad;
-  *dx_km = static_cast<float>(lon - services::location::lon()) * kKmPerDeg *
-           cosf(center_lat_rad);
-  *dy_km =
-      static_cast<float>(lat - services::location::lat()) * kKmPerDeg;
-  *dist_km = sqrtf((*dx_km) * (*dx_km) + (*dy_km) * (*dy_km));
-}
+using radar::distSqFromCenter;
+using radar::kDegToRad;
+using radar::kKmPerDeg;
+using radar::latLonToScreen;
+using radar::offsetKmFromCenter;
 
 /**
  * Dead-reckon an aircraft's position from its last-fetched fix along its ground
  * track, so it moves smoothly between ADS-B updates. Uses the same flat
- * 1° ≈ 111 km projection as offsetKmFromCenter(), so it round-trips exactly.
+ * projection as offsetKmFromCenter() (1° lat ≈ 111 km, longitude scaled by
+ * cos(centre latitude)), so it round-trips exactly.
  */
 void extrapolatedLatLon(const services::adsb::Aircraft& plane,
                         unsigned long base_ms, float* lat, float* lon) {
@@ -233,10 +226,14 @@ void extrapolatedLatLon(const services::adsb::Aircraft& plane,
   if (dist_km <= 0.0f) {
     return;
   }
-  constexpr float kDegToRad = 0.01745329252f;
   const float rad = plane.track_deg * kDegToRad;  // track: 0 = N, 90 = E
+  const float km_per_deg_lon =
+      kKmPerDeg *
+      cosf(static_cast<float>(services::location::lat()) * kDegToRad);
   *lat = plane.lat + (dist_km * cosf(rad)) / kKmPerDeg;
-  *lon = plane.lon + (dist_km * sinf(rad)) / kKmPerDeg;
+  if (km_per_deg_lon > 0.01f) {
+    *lon = plane.lon + (dist_km * sinf(rad)) / km_per_deg_lon;
+  }
 }
 
 float innerRingMaxKm() {
@@ -246,27 +243,7 @@ float innerRingMaxKm() {
                      static_cast<float>(radar::kGridOuterRadius));
 }
 
-/** Flat lat/lon as x/y: 1° ≈ 111 km, north = screen up. */
-void latLonToScreen(float lat, float lon, int* out_x, int* out_y) {
-  const float outer_km = radar::rangeCurrent().outer_km;
-  const float px_per_km = static_cast<float>(radar::kGridOuterRadius) / outer_km;
-
-  float dx_km = 0.0f;
-  float dy_km = 0.0f;
-  float dist_km = 0.0f;
-  offsetKmFromCenter(lat, lon, &dx_km, &dy_km, &dist_km);
-
-  *out_x = radar::kCenterX + static_cast<int>(lroundf(dx_km * px_per_km));
-  *out_y = radar::kCenterY - static_cast<int>(lroundf(dy_km * px_per_km));
-}
-
 bool isInsideOuterRingKm(float dist_km) { return dist_km <= innerRingMaxKm(); }
-
-int distSqFromCenter(int x, int y) {
-  const int dx = x - radar::kCenterX;
-  const int dy = y - radar::kCenterY;
-  return dx * dx + dy * dy;
-}
 
 bool isInsideOuterRing(int x, int y) {
   const int max_r = radar::kGridOuterRadius - radar::kAircraftInsideRingInsetPx;
@@ -289,10 +266,12 @@ bool beyondRingEdgeDotFromLatLon(float lat, float lon, int* out_x, int* out_y) {
   const int cx = radar::kCenterX;
   const int cy = radar::kCenterY;
   const int rim_r = radar::kCenterX - radar::kBeyondRingScreenMarginPx;
-  const float angle_rad = atan2f(dx_km, dy_km);
+  float right = 0.0f;
+  float up = 0.0f;
+  radar::rotateGroundToScreen(dx_km, dy_km, &right, &up);
 
-  *out_x = cx + static_cast<int>(lroundf(sinf(angle_rad) * rim_r));
-  *out_y = cy - static_cast<int>(lroundf(cosf(angle_rad) * rim_r));
+  *out_x = cx + static_cast<int>(lroundf(right / dist_km * rim_r));
+  *out_y = cy - static_cast<int>(lroundf(up / dist_km * rim_r));
   return true;
 }
 
@@ -301,32 +280,7 @@ void drawBeyondRingDot(int x, int y) {
                            radar::kColorAircraft);
 }
 
-void clipPointToOuterRing(int x0, int y0, int* x1, int* y1) {
-  const int max_r = radar::kGridOuterRadius;
-  const int max_r_sq = max_r * max_r;
-  if (distSqFromCenter(*x1, *y1) <= max_r_sq) {
-    return;
-  }
-
-  const int dx = *x1 - x0;
-  const int dy = *y1 - y0;
-  float t = 1.0f;
-  for (int step = 0; step < 20; ++step) {
-    const int px = x0 + static_cast<int>(lroundf(dx * t));
-    const int py = y0 + static_cast<int>(lroundf(dy * t));
-    if (distSqFromCenter(px, py) <= max_r_sq) {
-      *x1 = px;
-      *y1 = py;
-      return;
-    }
-    t -= 0.05f;
-    if (t <= 0.0f) {
-      *x1 = x0;
-      *y1 = y0;
-      return;
-    }
-  }
-}
+using radar::clipPointToOuterRing;
 
 int speedLineLengthPx(float gs_knots) {
   if (gs_knots <= 0.0f) {
@@ -347,16 +301,15 @@ int speedLineLengthPx(float gs_knots) {
   return len;
 }
 
+/** heading_deg is a compass bearing; the map rotation is applied here. */
 void noseTip(int cx, int cy, float heading_deg, int* tip_x, int* tip_y) {
-  constexpr float kDegToRad = 0.01745329252f;
-  const float rad = heading_deg * kDegToRad;
+  const float rad = radar::bearingToScreenDeg(heading_deg) * kDegToRad;
   *tip_x = cx + static_cast<int>(lroundf(sinf(rad) * radar::kAircraftNoseLenPx));
   *tip_y = cy - static_cast<int>(lroundf(cosf(rad) * radar::kAircraftNoseLenPx));
 }
 
 void drawHeadingTriangle(int cx, int cy, float heading_deg, uint16_t color) {
-  constexpr float kDegToRad = 0.01745329252f;
-  const float rad = heading_deg * kDegToRad;
+  const float rad = radar::bearingToScreenDeg(heading_deg) * kDegToRad;
   const float sin_h = sinf(rad);
   const float cos_h = cosf(rad);
 
@@ -387,8 +340,7 @@ void drawSpeedVector(int cx, int cy, float heading_deg, float track_deg,
   int tip_y = 0;
   noseTip(cx, cy, heading_deg, &tip_x, &tip_y);
 
-  constexpr float kDegToRad = 0.01745329252f;
-  const float rad = track_deg * kDegToRad;
+  const float rad = radar::bearingToScreenDeg(track_deg) * kDegToRad;
   int ex = tip_x + static_cast<int>(lroundf(sinf(rad) * len));
   int ey = tip_y - static_cast<int>(lroundf(cosf(rad) * len));
   clipPointToOuterRing(tip_x, tip_y, &ex, &ey);
@@ -638,11 +590,23 @@ void drawRings(int cx, int cy, int outer_radius) {
   }
 }
 
+/** N-S and E-W spokes; they turn with the map rotation. */
 void drawCrosshairs(int cx, int cy, int radius, uint16_t color) {
-  s_draw->drawWideLine(cx, cy - radius, cx, cy + radius,
-                       radar::kGridStrokeHalfWidth, color);
-  s_draw->drawWideLine(cx - radius, cy, cx + radius, cy,
-                       radar::kGridStrokeHalfWidth, color);
+  if (radar::mapRotationDeg() == 0) {
+    s_draw->drawWideLine(cx, cy - radius, cx, cy + radius,
+                         radar::kGridStrokeHalfWidth, color);
+    s_draw->drawWideLine(cx - radius, cy, cx + radius, cy,
+                         radar::kGridStrokeHalfWidth, color);
+    return;
+  }
+  for (float bearing : {0.0f, 90.0f}) {
+    float ux = 0.0f;
+    float uy = 0.0f;
+    radar::bearingToScreenUnit(bearing, &ux, &uy);
+    const float r = static_cast<float>(radius);
+    s_draw->drawWideLine(cx - ux * r, cy - uy * r, cx + ux * r, cy + uy * r,
+                         radar::kGridStrokeHalfWidth, color);
+  }
 }
 
 void drawCenterDot(int cx, int cy) {
@@ -654,11 +618,37 @@ void drawCardinalLabels() {
   const int cy = radar::kCenterY;
   const int edge = radar::kSize - 1;
 
-  drawCardinalLabel("N", cx, radar::kCardinalNorthOffsetY, textdatum_t::top_center);
-  drawCardinalLabel("S", cx, edge + radar::kCardinalSouthOffsetY,
-                    textdatum_t::bottom_center);
-  drawCardinalLabel("W", 0, cy, textdatum_t::middle_left);
-  drawCardinalLabel("E", edge, cy, textdatum_t::middle_right);
+  if (radar::mapRotationDeg() == 0) {
+    drawCardinalLabel("N", cx, radar::kCardinalNorthOffsetY, textdatum_t::top_center);
+    drawCardinalLabel("S", cx, edge + radar::kCardinalSouthOffsetY,
+                      textdatum_t::bottom_center);
+    drawCardinalLabel("W", 0, cy, textdatum_t::middle_left);
+    drawCardinalLabel("E", edge, cy, textdatum_t::middle_right);
+    return;
+  }
+
+  // Rotated map: walk the letters around the bezel, upright. The radius
+  // matches where the unrotated N/S/E/W sit; diagonals pull in a little so
+  // the glyph box stays on the round panel.
+  applyCardinalStyle();
+  const float half_h = static_cast<float>(s_draw->fontHeight()) * 0.5f;
+  const float base_r =
+      static_cast<float>(cy) - static_cast<float>(radar::kCardinalNorthOffsetY) - half_h;
+  static const struct {
+    const char* text;
+    float bearing;
+  } kLabels[] = {{"N", 0.0f}, {"E", 90.0f}, {"S", 180.0f}, {"W", 270.0f}};
+  for (const auto& label : kLabels) {
+    const float screen_rad = radar::bearingToScreenDeg(label.bearing) * kDegToRad;
+    const float r = base_r - radar::kCardinalDiagonalInsetPx *
+                                 fabsf(sinf(2.0f * screen_rad));
+    float ux = 0.0f;
+    float uy = 0.0f;
+    radar::bearingToScreenUnit(label.bearing, &ux, &uy);
+    drawCardinalLabel(label.text, cx + static_cast<int>(lroundf(ux * r)),
+                      cy + static_cast<int>(lroundf(uy * r)),
+                      textdatum_t::middle_center);
+  }
 }
 
 int scaleLabelAnchorX(int cx, int outer_radius) {
@@ -672,6 +662,10 @@ void drawScaleLabel(int cx, int cy, int outer_radius) {
                                scaleLabelAnchorX(cx, outer_radius), cy);
 }
 
+// Cached road raster; only the RGB332 frame sprite supports it.
+void compositeRoads(LGFX_Sprite& frame) { roads::compositeInto(frame); }
+void compositeRoads(lgfx::LovyanGFX&) {}
+
 template <typename Gfx>
 void drawStaticGrid(Gfx& gfx) {
   initLabelMetrics();
@@ -682,6 +676,7 @@ void drawStaticGrid(Gfx& gfx) {
   const int grid_r = radar::kGridOuterRadius;
 
   gfx.fillScreen(radar::kColorBackground);
+  compositeRoads(gfx);
   drawRings(cx, cy, grid_r);
   drawCrosshairs(cx, cy, grid_r, radar::kColorGrid);
   initPalette();

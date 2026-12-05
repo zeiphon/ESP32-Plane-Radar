@@ -47,6 +47,16 @@ unsigned long lastUpdateMs();
 using PollFn = void (*)();
 void setPollFn(PollFn fn);
 
+struct FetchStats {
+  uint32_t ok = 0;
+  uint32_t failed = 0;
+  /** HTTP status or negative HTTPClient error of the last failure (0 = none). */
+  int last_error = 0;
+  /** millis() of the last attempt (0 = never). */
+  unsigned long last_attempt_ms = 0;
+};
+FetchStats fetchStats();
+
 /** Fetch aircraft within fetch_radius_km of center_lat/lon from adsb.fi. */
 bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km);
 
